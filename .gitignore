@@ -1,0 +1,8 @@
+# Salidas y cache (los .pak generados y lo descargado de Mojang no se versionan)
+salida/
+cache/
+output/
+/*.pak
+*.part
+__pycache__/
+.tmp/
