@@ -30,7 +30,12 @@ oficial de Minecraft:
      irx/, sonidos legacy, arte de botones de gui/gui.png, panoramas,
      newfeatures.pak y proto.pak). diff/ no contiene ningun archivo de
      Mojang: son solo las entradas que no se pueden reproducir desde la
-     API de Mojang (ver diff/MANIFEST.txt).
+     API de Mojang (ver diff/MANIFEST.txt). Si diff/ no esta junto al
+     script (p. ej. se compartio solo este .py), el script baja los
+     archivos que falten desde el repo publico de GitHub, verificando
+     el SHA-256 de cada uno contra diff/MANIFEST.txt del repo; nunca
+     pisa archivos locales existentes. Se puede desactivar con
+     --no-download-diff / el checkbox de la ventana.
   5. Empaqueta todo en formato MCPK (el mismo de make_pak.py):
      assets.pak (obligatorio), newfeatures.pak y proto.pak.
 
@@ -66,6 +71,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.parse
 import urllib.request
 import urllib.error
 import wave
@@ -78,6 +84,11 @@ import zipfile
 MC_VERSION = "1.2.5"
 VERSION_MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
 OBJECTS_BASE_URL = "https://resources.download.minecraft.net"
+# Repo publico de OptiCraft Heritage con la diferencia (diff/). Se usa
+# solo si la carpeta diff/ local no esta o esta incompleta, para que
+# compartir este .py solo tambien funcione. El MANIFEST.txt del repo
+# trae el SHA-256 de cada archivo para verificar lo descargado.
+DIFF_REPO_RAW_BASE = "https://raw.githubusercontent.com/erluza/ocheritage-125-assets/main"
 USER_AGENT = "OptiCraft-Heritage-1.2.5-assets-builder/1.0"
 SAMPLE_RATE = 22050
 
@@ -177,6 +188,36 @@ def download_verified(url, dest, expected_sha1=None, expected_size=None, refresh
         raise RuntimeError("SHA-1 no coincide al descargar %s (descarga corrupta)" % url)
     os.replace(part, dest)
     return True
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download_diff_file(url, dest, expected_size, expected_sha256):
+    """Baja un archivo de diff/ verificando tamano y SHA-256 del MANIFEST."""
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+    part = dest + ".part"
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r, open(part, "wb") as out:
+            shutil.copyfileobj(r, out, 1 << 20)
+    except (urllib.error.URLError, OSError) as e:
+        if os.path.exists(part):
+            os.remove(part)
+        raise RuntimeError("no se pudo descargar la diferencia desde %s\n%s" % (url, e))
+    if expected_size is not None and os.path.getsize(part) != expected_size:
+        os.remove(part)
+        raise RuntimeError("tamano inesperado al descargar %s" % url)
+    if expected_sha256 is not None and sha256_file(part) != expected_sha256:
+        os.remove(part)
+        raise RuntimeError("SHA-256 no coincide al descargar %s "
+                           "(el MANIFEST del repo no coincide)" % url)
+    os.replace(part, dest)
 
 
 def java_string_hash(text):
@@ -559,20 +600,158 @@ def copy_tree_over(src_root, dst_root, log, what):
     return count
 
 
+def parse_diff_manifest(raw_bytes):
+    """MANIFEST.txt de diff/: sha256, bytes, categoria, pak, entrada."""
+    entries = []
+    for line in raw_bytes.decode("utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 4)
+        if len(parts) < 5:
+            continue
+        sha256, size, category, pak, entry = parts
+        try:
+            size = int(size)
+        except ValueError:
+            continue
+        entries.append({"sha256": sha256, "size": size, "category": category,
+                        "pak": pak, "entry": entry.strip()})
+    return entries
+
+
+def ensure_diff_from_repo(diff_dir, cache_dir, paks, enabled, raw_base, log, progress):
+    """
+    Devuelve la carpeta diff/ efectiva. Si la diferencia local esta
+    completa la usa tal cual; si falta (o esta incompleta) y `enabled`,
+    baja solo los archivos que faltan desde el repo publico (GitHub raw),
+    verificando SHA-256 contra su MANIFEST.txt. Nunca pisa un archivo
+    local existente: una carpeta diff/ propia/modificada se respeta.
+    Si `diff_dir` no se puede escribir, baja en cache_dir/diff.
+    """
+    if not diff_dir:
+        diff_dir = os.path.join(cache_dir, "diff")
+
+    def pak_present(base, pak):
+        root = os.path.join(base, pak)
+        if not os.path.isdir(root):
+            return False
+        for _dir, _sub, names in os.walk(root):
+            if names:
+                return True
+        return False
+
+    def entry_path(base, e):
+        return os.path.join(base, e["pak"], *e["entry"].split("/"))
+
+    # ¿Se conoce (por el MANIFEST local) algun archivo faltante?
+    missing_known = False
+    local_manifest = os.path.join(diff_dir, "MANIFEST.txt")
+    if os.path.isfile(local_manifest):
+        try:
+            with open(local_manifest, "rb") as f:
+                for e in parse_diff_manifest(f.read()):
+                    if e["pak"] in paks and not os.path.isfile(entry_path(diff_dir, e)):
+                        missing_known = True
+                        break
+        except OSError:
+            pass
+    if all(pak_present(diff_dir, p) for p in paks) and not missing_known:
+        return diff_dir
+    if not enabled:
+        return diff_dir
+
+    raw_base = (raw_base or DIFF_REPO_RAW_BASE).rstrip("/")
+    log("La diferencia OptiCraft no esta completa en %s" % diff_dir)
+    log("Buscandola en el repo: %s/diff/MANIFEST.txt ..." % raw_base)
+    try:
+        raw_manifest = http_get_bytes(raw_base + "/diff/MANIFEST.txt", timeout=60)
+    except Exception as e:
+        raise RuntimeError(
+            "No se encontro diff/ local y tampoco se pudo bajar el "
+            "MANIFEST.txt del repo (%s).\n%s\n"
+            "Clona https://github.com/erluza/ocheritage-125-assets o "
+            "pone la carpeta diff/ junto al script." % (raw_base, e))
+    entries = parse_diff_manifest(raw_manifest)
+    wanted = [e for e in entries if e["pak"] in paks]
+    if not wanted:
+        raise RuntimeError("el MANIFEST del repo no lista archivos para: %s"
+                           % ", ".join(paks))
+
+    # Carpeta efectiva escribible (si diff/ esta en una ruta de solo
+    # lectura, se usa cache/diff y se copian primero los locales que haya).
+    effective = diff_dir
+    try:
+        os.makedirs(effective, exist_ok=True)
+        probe = os.path.join(effective, ".och-write-test")
+        with open(probe, "wb") as f:
+            f.write(b"")
+        os.remove(probe)
+    except OSError:
+        effective = os.path.join(cache_dir, "diff")
+        os.makedirs(effective, exist_ok=True)
+        log("AVISO: %s no es escribible; la diferencia se baja en %s"
+            % (diff_dir, effective))
+        for pak in paks:
+            src = os.path.join(diff_dir, pak)
+            if os.path.isdir(src):
+                copy_tree_over(src, os.path.join(effective, pak), log,
+                               "diferencia local existente (%s)" % pak)
+
+    todo = [e for e in wanted if not os.path.isfile(entry_path(effective, e))]
+    if todo:
+        log("descargando %d archivos de diff/ desde el repo..." % len(todo))
+        done = [0]
+        lock = threading.Lock()
+
+        def job(e):
+            rel = e["pak"] + "/" + e["entry"]
+            url = raw_base + "/diff/" + urllib.parse.quote(rel, safe="/")
+            download_diff_file(url, entry_path(effective, e), e["size"], e["sha256"])
+            with lock:
+                done[0] += 1
+                return done[0]
+
+        workers = max(1, min(8, os.cpu_count() or 4))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for n in pool.map(job, todo):
+                if progress:
+                    progress(0.02 * (n / float(len(todo))), "bajando diff/ del repo")
+                if n % 50 == 0 or n == len(todo):
+                    log("  diff/: %d/%d archivos" % (n, len(todo)))
+    # Guardar el MANIFEST solo si no habia uno local (si habia, se respeta).
+    local_mp = os.path.join(effective, "MANIFEST.txt")
+    if not os.path.isfile(local_mp):
+        with open(local_mp, "wb") as f:
+            f.write(raw_manifest)
+    present = sum(1 for e in wanted if os.path.isfile(entry_path(effective, e)))
+    log("diferencia lista en %s (%d/%d archivos)" % (effective, present, len(wanted)))
+    return effective
+
+
 # --------------------------------------------------------------------------
 # Construccion
 # --------------------------------------------------------------------------
 
-def build_all(out_dir, diff_dir, cache_dir, ffmpeg_explicit, only, log, progress, refresh=False):
+def build_all(out_dir, diff_dir, cache_dir, ffmpeg_explicit, only, log, progress,
+              refresh=False, download_diff=True, diff_raw_base=None):
     """
     Construye los .pak pedidos en `only` dentro de `out_dir`.
     log(msg) y progress(fraccion_o_None, msg) son callbacks de GUI/CLI.
+    Si download_diff y la diferencia local esta incompleta, se baja lo
+    que falta desde el repo (ver ensure_diff_from_repo).
     Devuelve la lista de (pak, entradas, bytes, ruta) construidos.
     """
     results = []
     os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(cache_dir, exist_ok=True)
+    if not diff_dir:
+        diff_dir = os.path.join(cache_dir, "diff")
     # Orden fijo: assets.pak primero (es el obligatorio).
     ordered = [p for p in ("assets.pak", "newfeatures.pak", "proto.pak") if p in only]
+    if ordered:
+        diff_dir = ensure_diff_from_repo(diff_dir, cache_dir, ordered,
+                                         download_diff, diff_raw_base, log, progress)
 
     ffmpeg = None
     mojang = None
@@ -717,8 +896,10 @@ def build_all(out_dir, diff_dir, cache_dir, ffmpeg_explicit, only, log, progress
                 raise RuntimeError(
                     "Falta %s para construir %s.\n"
                     "Ese .pak es 100%% diferencia OptiCraft: clona este "
-                    "repositorio completo (script + diff/) o indica otra "
-                    "carpeta diff con --diff / el campo Diferencia." % (src_root, pak))
+                    "repositorio completo (script + diff/), indica otra "
+                    "carpeta diff con --diff / el campo Diferencia, o "
+                    "activa la descarga de diff/ desde el repo "
+                    "(--no-download-diff esta desactivandola)." % (src_root, pak))
             progress(0.95, "empaquetando " + pak)
             out_path = os.path.join(out_dir, pak)
             n, size = build_pak(src_root, out_path, PAK_ALIGN[pak])
@@ -754,6 +935,12 @@ def cli_main(argv):
                    help="lista separada por comas: assets.pak,newfeatures.pak,proto.pak")
     p.add_argument("--refresh", action="store_true",
                    help="descargar de nuevo aunque este en cache")
+    p.add_argument("--no-download-diff", action="store_true",
+                   help="no bajar diff/ desde el repo si falta localmente "
+                        "(por defecto se baja solo lo que falta, con SHA-256)")
+    p.add_argument("--diff-url", default=None,
+                   help="base raw del repo de diff/ "
+                        "(default: %s)" % DIFF_REPO_RAW_BASE)
     args = p.parse_args(argv[1:])
     if args.gui:
         return run_gui()
@@ -781,7 +968,9 @@ def cli_main(argv):
 
     try:
         results = build_all(out_dir, diff_dir, cache_dir, args.ffmpeg, only,
-                            log, progress, refresh=args.refresh)
+                            log, progress, refresh=args.refresh,
+                            download_diff=not args.no_download_diff,
+                            diff_raw_base=args.diff_url)
     except Exception as e:
         import traceback
         print("\nERROR: %s" % e, file=sys.stderr)
@@ -968,6 +1157,11 @@ def run_gui():
     c = tk.Checkbutton(f3, text="Reutilizar la cache de descargas de Mojang (recomendado)",
                        variable=use_cache_var, bg=PANEL, font=("Tahoma", 9))
     c.pack(anchor="w"); set_busy_widgets.append(c)
+    download_diff_var = tk.BooleanVar(value=True)
+    c = tk.Checkbutton(f3, text="Si diff/ falta o esta incompleto, bajarlo del repo de GitHub "
+                                "(erluza/ocheritage-125-assets, SHA-256)",
+                       variable=download_diff_var, bg=PANEL, font=("Tahoma", 9))
+    c.pack(anchor="w"); set_busy_widgets.append(c)
 
     # ---- botones ----
     btns = tk.Frame(body, bg=BG)
@@ -992,8 +1186,8 @@ def run_gui():
         if proto_var.get():
             only.append("proto.pak")
         out_dir = out_var.get().strip()
-        diff_dir = diff_var.get().strip()
-        cache_dir = cache_var.get().strip()
+        diff_dir = diff_var.get().strip() or os.path.join(script_dir, "diff")
+        cache_dir = cache_var.get().strip() or os.path.join(script_dir, "cache")
         ff = ffmpeg_var.get().strip() or None
         refresh = not use_cache_var.get()
         if not out_dir:
@@ -1011,7 +1205,8 @@ def run_gui():
         def run():
             try:
                 res = build_all(out_dir, diff_dir, cache_dir, ff, only,
-                                log_gui, progress_gui, refresh=refresh)
+                                log_gui, progress_gui, refresh=refresh,
+                                download_diff=download_diff_var.get())
                 qput("done", (True, res))
             except Exception as e:
                 qput("done", (False, str(e)))
@@ -1052,6 +1247,8 @@ def run_gui():
     append_log("1) baja client.jar 1.2.5 + recursos pre-1.6 desde la API de Mojang (SHA-1 ok)")
     append_log("2) convierte sonidos a .adp y musica/discos a .pcm (ffmpeg + XOR de .mus)")
     append_log("3) suma diff/ (lo propio de OptiCraft) y empaqueta MCPK")
+    append_log("Si diff/ no esta junto al script, lo baja solo desde el repo de GitHub "
+               "(SHA-256 del MANIFEST; sin pisar archivos locales).")
     if ffmpeg_var.get():
         append_log("ffmpeg detectado: %s" % ffmpeg_var.get())
     else:

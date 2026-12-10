@@ -59,6 +59,15 @@ version_manifest_v2.json
      `diff/` reemplaza: `assets/gui/gui.png` (filas de botones Heritage:
      gris / verde hover / gris deshabilitado) y
      `assets/title/bg/panorama0–5.png`.
+   - Si la carpeta `diff/` no está junto al script (por ejemplo si solo
+     se compartió `build_assets_gui.py`), el script la busca en este
+     repo público de GitHub: baja **solo los archivos que faltan**
+     verificando el SHA-256 de cada uno contra `diff/MANIFEST.txt`, y
+     **nunca pisa** un archivo local existente. Queda guardada en
+     `diff/` junto al script (o en `cache/diff` si esa carpeta no se
+     puede escribir), así que la próxima corrida ya la usa local.
+     Se desactiva con `--no-download-diff` / desmarcando el checkbox
+     de la ventana; otro fork se puede indicar con `--diff-url`.
 3. **Empaquetado MCPK** idéntico al de `make_pak.py` del proyecto
    (tabla FNV-1a ordenada, datos alineados: 64 en `assets`/`newfeatures`,
    16 en `proto`, como la build original).
@@ -83,7 +92,8 @@ version_manifest_v2.json
 - **ffmpeg** en el PATH (o la ruta a mano en la GUI / `--ffmpeg`).
   En Windows: `winget install Gyan.FFmpeg` o <https://ffmpeg.org/download.html>.
   Como fallback acepta el paquete `imageio-ffmpeg` si está instalado.
-- Internet (para bajar ~50 MB desde Mojang la primera vez; queda en `cache/`).
+- Internet (para bajar ~50 MB desde Mojang la primera vez; queda en `cache/`.
+  Si falta `diff/` local, también baja esos 15 MB desde este repo).
 
 ## Uso
 
@@ -108,10 +118,16 @@ python build_assets_gui.py --cli --out ./salida --only assets.pak
 python build_assets_gui.py --cli --ffmpeg /ruta/a/ffmpeg --refresh
 ```
 
-Opciones: `--out` (salida, default `salida/`), `--diff` (`diff/` del repo),
-`--cache` (`cache/`, descargas verificadas reutilizables), `--refresh`
-(bajar de nuevo ignorando la caché), `--only a.pak,b.pak` (omite el resto;
-`assets.pak` es el único obligatorio).
+Opciones: `--out` (salida, default `salida/`), `--diff` (`diff/` del repo;
+si falta, se baja del repo salvo `--no-download-diff`), `--diff-url`
+(otro repo raw para `diff/`), `--cache` (`cache/`, descargas verificadas
+reutilizables), `--refresh` (bajar de nuevo ignorando la caché),
+`--only a.pak,b.pak` (omite el resto; `assets.pak` es el único obligatorio).
+
+> **Compartir solo el script:** `build_assets_gui.py` alcanza. La primera
+> corrida baja `diff/` desde este repo (SHA-256 verificado) y lo deja
+> junto al script; no hace falta clonar el repo entero. Probado: copia
+> del `.py` solo en una carpeta vacía construye los 3 `.pak` (812/23/27).
 
 Al terminar, copiá los `.pak` junto al ELF de la build (carpeta de la
 105.0 USB) y listo.
